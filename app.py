@@ -1,158 +1,352 @@
 import datetime
+import numpy as np
 import pandas as pd
-import streamlit as st
-import yfinance as yf
+import plotly.express as px
 import plotly.graph_objects as go
+import streamlit as st
+
+from portfolio.constructor import (
+    BENCHMARKS,
+    WEIGHTING_STRATEGIES,
+    WEIGHTING_DESCRIPTIONS,
+    fetch_prices,
+    compute_target_weights,
+    simulate_portfolio,
+)
+from portfolio.screener import (
+    INVESTMENT_STRATEGIES,
+    INVESTMENT_DESCRIPTIONS,
+    screen_stocks,
+)
+from portfolio import metrics as m
 
 st.set_page_config(
-    page_title="PnL Dashboard",
+    page_title="Portfolio Constructor",
+    page_icon="📊",
     layout="wide",
     initial_sidebar_state="expanded",
 )
 
-st.title("Risk Treasury PnL Dashboard")
-st.markdown(
-    "Use this dashboard to analyze portfolio performance, horizon-based PnL, and stress-testing scenarios with Yahoo Finance data."
-)
+HORIZONS = {
+    "1 Year":   365,
+    "3 Years":  3 * 365,
+    "5 Years":  5 * 365,
+    "10 Years": 10 * 365,
+    "Max":      25 * 365,
+}
 
+DEFAULT_REBAL = "QE"  # quarterly, not exposed in UI
+
+# ── Helpers ────────────────────────────────────────────────────────────────────
+def pct(v: float) -> str:
+    return f"{v:.2%}" if v == v else "—"
+
+def num(v: float, d: int = 2) -> str:
+    return f"{v:.{d}f}" if v == v else "—"
+
+def _rdylgn(col: pd.Series) -> list:
+    mn, mx = col.min(), col.max()
+    def _css(v):
+        if mn == mx or v != v:
+            return ""
+        ratio = max(0.0, min(1.0, (v - mn) / (mx - mn)))
+        r = int(220 * (1 - ratio))
+        g = int(190 * ratio)
+        return f"background-color: rgba({r},{g},60,0.35)"
+    return [_css(v) for v in col]
+
+# ── Sidebar ────────────────────────────────────────────────────────────────────
 with st.sidebar:
-    st.header("Portfolio Inputs")
-    tickers = st.text_input(
-        "Equity tickers (comma-separated)", "AAPL, MSFT, AMZN"
+    st.markdown("## 📊 Portfolio Constructor")
+    st.divider()
+
+    inv_strategy = st.selectbox(
+        "Investment Strategy",
+        INVESTMENT_STRATEGIES,
+        help="\n".join(f"**{k}**: {v}" for k, v in INVESTMENT_DESCRIPTIONS.items()),
     )
-    weights = st.text_input(
-        "Portfolio weights (comma-separated)", "0.4, 0.3, 0.3"
+
+    n_stocks = st.number_input(
+        "Number of Investments",
+        min_value=2,
+        max_value=50,
+        value=10,
+        step=1,
     )
-    horizon_months = st.slider(
-        "Investment horizon (months)", min_value=1, max_value=60, value=12
+
+    weight_strategy = st.selectbox(
+        "Weighting Strategy",
+        WEIGHTING_STRATEGIES,
+        help="\n".join(f"**{k}**: {v}" for k, v in WEIGHTING_DESCRIPTIONS.items()),
     )
-    start_date = st.date_input(
-        "History start date",
-        value=datetime.date.today() - datetime.timedelta(days=365),
-        max_value=datetime.date.today(),
-    )
-    end_date = st.date_input(
-        "History end date",
-        value=datetime.date.today(),
-        max_value=datetime.date.today(),
-    )
-    st.header("Stress Testing")
-    shock_pct = st.slider(
-        "Daily shock magnitude (%)",
+
+    # Custom weights only shown if Custom is selected — requires tickers first,
+    # so we handle it after compute when tickers are known.
+    custom_weights_input = {}
+    if weight_strategy == "Custom":
+        st.caption("Custom weights will be set to equal until you build the portfolio once, then adjust below.")
+
+    benchmark_label = st.selectbox("Benchmark", list(BENCHMARKS.keys()), index=0)
+    benchmark_ticker = BENCHMARKS[benchmark_label]
+    if benchmark_ticker == "__custom__":
+        benchmark_ticker = st.text_input("Benchmark ticker", "SPY").upper().strip()
+
+    rf_rate = st.number_input(
+        "Risk-Free Rate (%)",
         min_value=0.0,
-        max_value=15.0,
+        max_value=20.0,
         value=5.0,
-        step=0.5,
-    )
-    show_stress = st.checkbox("Show stress scenario", value=True)
+        step=0.25,
+        format="%.2f",
+    ) / 100
 
-if not tickers:
-    st.warning("Enter at least one ticker symbol to load data.")
-    st.stop()
+    horizon_label = st.selectbox("Investment Horizon", list(HORIZONS.keys()), index=2)
+    horizon_days = HORIZONS[horizon_label]
 
-clean_tickers = [t.strip().upper() for t in tickers.split(",") if t.strip()]
-weights_list = [float(w.strip()) for w in weights.split(",") if w.strip()]
+    st.divider()
+    compute_btn = st.button("Compute Portfolio", type="primary", use_container_width=True)
 
-if len(weights_list) != len(clean_tickers):
-    st.error("The number of weights must match the number of tickers.")
-    st.stop()
+# ── Compute ────────────────────────────────────────────────────────────────────
+if compute_btn:
+    end_date = datetime.date.today()
+    start_date = end_date - datetime.timedelta(days=horizon_days)
 
-weights_series = pd.Series(weights_list, index=clean_tickers)
-weights_series = weights_series / weights_series.sum()
+    with st.spinner(f"Screening {inv_strategy.lower()} stocks…"):
+        tickers = screen_stocks(inv_strategy, int(n_stocks))
 
-@st.cache_data
+    all_fetch = list(tickers)
+    if benchmark_ticker and benchmark_ticker not in all_fetch:
+        all_fetch.append(benchmark_ticker)
 
-def load_data(tickers, start, end):
-    raw = yf.download(tickers, start=start, end=end, progress=False, group_by="ticker")
-    return raw
+    with st.spinner("Fetching market data…"):
+        prices_raw = fetch_prices(all_fetch, str(start_date), str(end_date))
 
-with st.spinner("Loading market data..."):
-    raw_data = load_data(clean_tickers, start_date, end_date)
+    if prices_raw.empty:
+        st.error("No market data returned. Try a different strategy or horizon.")
+        st.stop()
 
-st.subheader("Market Data Summary")
-if raw_data.empty:
-    st.warning("No data returned from Yahoo Finance for the selected date range.")
-    st.stop()
+    bench_prices = None
+    if benchmark_ticker and benchmark_ticker in prices_raw.columns:
+        bench_prices = prices_raw[[benchmark_ticker]].copy()
 
-if len(clean_tickers) == 1:
-    prices = raw_data["Close"].to_frame(name=clean_tickers[0])
-else:
-    prices = raw_data["Close"].copy()
+    valid_tickers = [
+        t for t in tickers
+        if t in prices_raw.columns and prices_raw[t].notna().any()
+    ]
+    if not valid_tickers:
+        st.error("No valid price data found for the screened tickers.")
+        st.stop()
 
-returns = prices.pct_change().dropna()
-weighted_returns = returns.dot(weights_series)
+    # bfill after ffill so stocks with a shorter history don't truncate the
+    # entire DataFrame — early NaN rows are filled backward from first traded price.
+    prices = prices_raw[valid_tickers].ffill().bfill()
+    prices = prices.dropna(axis=1, how="all")  # drop any ticker with zero data
+    valid_tickers = [t for t in valid_tickers if t in prices.columns]
+    if len(prices) < 30 or not valid_tickers:
+        st.error("Not enough trading data for this horizon. Try a longer period.")
+        st.stop()
 
-cumulative_returns = (1 + returns).cumprod() - 1
-portfolio_cumulative = (1 + weighted_returns).cumprod() - 1
+    returns = prices.pct_change().dropna()
 
-col1, col2 = st.columns(2)
-col1.metric("Start Date", start_date)
-col1.metric("End Date", end_date)
-col1.metric("Horizon (months)", horizon_months)
-col2.metric("Portfolio Value Weighting", "Yes")
-col2.metric("Number of assets", len(clean_tickers))
-col2.metric("Latest cumulative return", f"{portfolio_cumulative.iloc[-1] * 100:.2f}%")
+    with st.spinner("Computing weights…"):
+        try:
+            target_weights = compute_target_weights(
+                weight_strategy, valid_tickers, returns
+            )
+        except Exception as e:
+            st.warning(f"Optimisation failed ({e}) — falling back to equal weight.")
+            target_weights = pd.Series(
+                np.ones(len(valid_tickers)) / len(valid_tickers), index=valid_tickers
+            )
 
-st.subheader("Portfolio PnL & Returns")
-fig = go.Figure()
-fig.add_trace(
-    go.Scatter(
-        x=portfolio_cumulative.index,
-        y=portfolio_cumulative.values.flatten() * 100,
-        mode="lines",
-        name="Portfolio Cumulative Return",
-    )
-)
-for ticker in clean_tickers:
-    fig.add_trace(
-        go.Scatter(
-            x=cumulative_returns.index,
-            y=cumulative_returns[ticker] * 100,
-            mode="lines",
-            name=f"{ticker} Cumulative Return",
-            opacity=0.6,
+    portfolio_values = simulate_portfolio(prices, target_weights, DEFAULT_REBAL)
+
+    bench_values = None
+    if bench_prices is not None:
+        bp = bench_prices.reindex(portfolio_values.index).ffill().dropna()
+        if not bp.empty:
+            bench_values = bp[benchmark_ticker] / bp[benchmark_ticker].iloc[0]
+            bench_values.name = benchmark_label
+
+    asset_values = {
+        t: (prices[t].reindex(portfolio_values.index).ffill() /
+            prices[t].reindex(portfolio_values.index).ffill().iloc[0])
+        for t in valid_tickers
+    }
+
+    st.session_state["results"] = {
+        "portfolio_values": portfolio_values,
+        "bench_values": bench_values,
+        "asset_values": asset_values,
+        "target_weights": target_weights,
+        "prices": prices,
+        "returns": returns,
+        "inv_strategy": inv_strategy,
+        "weight_strategy": weight_strategy,
+        "benchmark_label": benchmark_label if bench_values is not None else None,
+        "horizon_label": horizon_label,
+        "rf_rate": rf_rate,
+        "tickers": valid_tickers,
+    }
+
+# ── Display ────────────────────────────────────────────────────────────────────
+if "results" not in st.session_state:
+    st.title("Portfolio Constructor")
+    st.markdown("---")
+    col, _ = st.columns([2, 1])
+    with col:
+        st.info(
+            "Configure your portfolio in the sidebar and click **Compute Portfolio** to get started.\n\n"
+            "The app will automatically screen stocks matching your investment strategy, "
+            "apply your chosen weighting method, and plot performance against the benchmark "
+            "over your selected horizon."
         )
+    st.stop()
+
+r = st.session_state["results"]
+pv = r["portfolio_values"]
+bv = r["bench_values"]
+tw = r["target_weights"]
+rf = r["rf_rate"]
+
+port_metrics = m.compute_metrics(pv, bv, rf)
+
+# ── Page header ────────────────────────────────────────────────────────────────
+st.title("Portfolio Constructor")
+st.caption(
+    f"{r['inv_strategy']} · {r['weight_strategy']} · "
+    f"{r['horizon_label']} · "
+    + (f"vs {r['benchmark_label']}" if r["benchmark_label"] else "no benchmark")
 )
+
+# ── Main chart ─────────────────────────────────────────────────────────────────
+fig = go.Figure()
+
+fig.add_trace(go.Scatter(
+    x=pv.index,
+    y=(pv - 1) * 100,
+    mode="lines",
+    name=f"{r['inv_strategy']} Portfolio",
+    line=dict(width=2.5, color="#2563EB"),
+    hovertemplate="%{y:.2f}%<extra>Portfolio</extra>",
+))
+
+if bv is not None:
+    fig.add_trace(go.Scatter(
+        x=bv.index,
+        y=(bv - 1) * 100,
+        mode="lines",
+        name=r["benchmark_label"],
+        line=dict(width=1.5, color="#6B7280", dash="dash"),
+        hovertemplate="%{y:.2f}%<extra>" + r["benchmark_label"] + "</extra>",
+    ))
+
+# Individual holdings as toggle-able traces
+for ticker, av in r["asset_values"].items():
+    fig.add_trace(go.Scatter(
+        x=av.index,
+        y=(av - 1) * 100,
+        mode="lines",
+        name=ticker,
+        opacity=0.45,
+        line=dict(width=1),
+        visible="legendonly",
+        hovertemplate="%{y:.2f}%<extra>" + ticker + "</extra>",
+    ))
+
 fig.update_layout(
-    title="Cumulative Returns (%)",
     xaxis_title="Date",
-    yaxis_title="Return (%)",
-    legend_title="Series",
+    yaxis_title="Cumulative Return (%)",
     template="plotly_white",
+    hovermode="x unified",
+    legend=dict(
+        orientation="h",
+        yanchor="bottom", y=1.01,
+        xanchor="right", x=1,
+        font=dict(size=12),
+    ),
+    height=480,
+    margin=dict(t=40, b=40, l=60, r=20),
 )
 st.plotly_chart(fig, use_container_width=True)
 
-if show_stress:
-    st.subheader("Stress Scenario")
-    shock_label = f"Simulated {shock_pct:.1f}% daily shock"
-    stressed_returns = returns - shock_pct / 100.0
-    stressed_cumulative = (1 + stressed_returns).cumprod() - 1
-    stressed_portfolio = (1 + stressed_returns.dot(weights_series)).cumprod() - 1
+# ── KPI cards ──────────────────────────────────────────────────────────────────
+st.divider()
 
-    fig2 = go.Figure()
-    fig2.add_trace(
-        go.Scatter(
-            x=portfolio_cumulative.index,
-            y=portfolio_cumulative.values.flatten() * 100,
-            mode="lines",
-            name="Base Portfolio",
-        )
-    )
-    fig2.add_trace(
-        go.Scatter(
-            x=stressed_portfolio.index,
-            y=stressed_portfolio.values.flatten() * 100,
-            mode="lines",
-            name=shock_label,
-        )
-    )
-    fig2.update_layout(
-        title="Base vs Stress Portfolio Cumulative Returns (%)",
-        xaxis_title="Date",
-        yaxis_title="Return (%)",
-        template="plotly_white",
-    )
-    st.plotly_chart(fig2, use_container_width=True)
+row1 = st.columns(4)
+row1[0].metric("Total Return", pct(port_metrics["Total Return"]))
+row1[1].metric("Annualised Return", pct(port_metrics["Annualized Return"]))
+row1[2].metric("Volatility", pct(port_metrics["Volatility (Ann.)"]))
+row1[3].metric("Sharpe Ratio", num(port_metrics["Sharpe Ratio"]))
 
-st.subheader("Raw Closing Prices")
-st.dataframe(prices.tail(10))
+row2 = st.columns(4)
+row2[0].metric("Max Drawdown", pct(port_metrics["Max Drawdown"]))
+row2[1].metric("Sortino Ratio", num(port_metrics["Sortino Ratio"]))
+row2[2].metric("Calmar Ratio", num(port_metrics["Calmar Ratio"]))
+row2[3].metric("Win Rate", pct(port_metrics["Win Rate"]))
+
+if bv is not None:
+    bench_metrics = m.compute_metrics(bv, None, rf)
+    st.divider()
+    row3 = st.columns(4)
+    row3[0].metric("Beta", num(port_metrics.get("Beta", float("nan"))))
+    row3[1].metric("Alpha (Ann.)", pct(port_metrics.get("Alpha (Ann.)", float("nan"))))
+    row3[2].metric(f"{r['benchmark_label']} Return", pct(bench_metrics["Annualized Return"]))
+    row3[3].metric(f"{r['benchmark_label']} Sharpe", num(bench_metrics["Sharpe Ratio"]))
+
+# ── Holdings detail ────────────────────────────────────────────────────────────
+with st.expander("Holdings breakdown", expanded=False):
+    col_weights, col_corr = st.columns([1, 2])
+
+    with col_weights:
+        fig_bar = go.Figure(go.Bar(
+            x=tw.index.tolist(),
+            y=(tw.values * 100).round(1).tolist(),
+            marker_color="#2563EB",
+            text=[f"{v:.1f}%" for v in tw.values * 100],
+            textposition="outside",
+        ))
+        fig_bar.update_layout(
+            title="Weights",
+            xaxis_title="", yaxis_title="Weight (%)",
+            template="plotly_white", height=320,
+            margin=dict(t=40, b=20, l=20, r=20),
+        )
+        st.plotly_chart(fig_bar, use_container_width=True)
+
+    with col_corr:
+        if len(r["tickers"]) > 1:
+            corr = r["returns"].corr()
+            fig_corr = px.imshow(
+                corr, text_auto=".2f",
+                color_continuous_scale="RdBu_r", zmin=-1, zmax=1,
+                title="Return Correlations",
+            )
+            fig_corr.update_layout(height=320, margin=dict(t=40, b=10, l=10, r=10))
+            st.plotly_chart(fig_corr, use_container_width=True)
+
+    rows = []
+    for ticker in r["tickers"]:
+        av = r["asset_values"][ticker]
+        rows.append({
+            "Ticker": ticker,
+            "Weight": tw[ticker],
+            "Total Return": m.total_return(av),
+            "Ann. Return": m.annualized_return(av),
+            "Volatility": m.annualized_volatility(av),
+            "Max Drawdown": m.max_drawdown(av),
+            "Sharpe": m.sharpe_ratio(av, rf),
+        })
+    df_h = pd.DataFrame(rows).set_index("Ticker")
+    st.dataframe(
+        df_h.style.format({
+            "Weight": "{:.1%}",
+            "Total Return": "{:.2%}",
+            "Ann. Return": "{:.2%}",
+            "Volatility": "{:.2%}",
+            "Max Drawdown": "{:.2%}",
+            "Sharpe": "{:.2f}",
+        }).apply(_rdylgn, subset=["Ann. Return", "Sharpe"]),
+        use_container_width=True,
+        height=min(60 + len(r["tickers"]) * 38, 520),
+    )
