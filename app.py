@@ -209,7 +209,7 @@ bv = r["bench_values"]
 tw = r["target_weights"]
 rf = r["rf_rate"]
 
-port_metrics = m.compute_metrics(pv, bv, rf)
+ROLLING_WINDOWS = {"3M": 63, "6M": 126, "1Y": 252, "2Y": 504}
 
 # ── Page header ────────────────────────────────────────────────────────────────
 st.title("Portfolio Constructor")
@@ -273,6 +273,32 @@ st.plotly_chart(fig, use_container_width=True)
 # ── KPI cards ──────────────────────────────────────────────────────────────────
 st.divider()
 
+# Rolling toggle — right-aligned
+ctrl_left, ctrl_mid, ctrl_right = st.columns([3, 1, 1])
+with ctrl_mid:
+    rolling_on = st.toggle("Rolling", value=False)
+with ctrl_right:
+    window_label = st.selectbox(
+        "Window",
+        list(ROLLING_WINDOWS.keys()),
+        index=2,
+        disabled=not rolling_on,
+        label_visibility="collapsed",
+    )
+
+# Slice series to trailing window when rolling is active
+if rolling_on:
+    n_days = ROLLING_WINDOWS[window_label]
+    pv_m = pv.iloc[-n_days:] if len(pv) > n_days else pv
+    bv_m = bv.iloc[-n_days:] if bv is not None and len(bv) > n_days else bv
+    window_note = f"Trailing {window_label}"
+else:
+    pv_m, bv_m = pv, bv
+    window_note = "Full period"
+
+port_metrics = m.compute_metrics(pv_m, bv_m, rf)
+st.caption(f"Metrics: {window_note}")
+
 row1 = st.columns(4)
 row1[0].metric("Total Return", pct(port_metrics["Total Return"]))
 row1[1].metric("Annualised Return", pct(port_metrics["Annualized Return"]))
@@ -286,7 +312,7 @@ row2[2].metric("Calmar Ratio", num(port_metrics["Calmar Ratio"]))
 row2[3].metric("Win Rate", pct(port_metrics["Win Rate"]))
 
 if bv is not None:
-    bench_metrics = m.compute_metrics(bv, None, rf)
+    bench_metrics = m.compute_metrics(bv_m, None, rf)
     st.divider()
     row3 = st.columns(4)
     row3[0].metric("Beta", num(port_metrics.get("Beta", float("nan"))))
@@ -294,8 +320,104 @@ if bv is not None:
     row3[2].metric(f"{r['benchmark_label']} Return", pct(bench_metrics["Annualized Return"]))
     row3[3].metric(f"{r['benchmark_label']} Sharpe", num(bench_metrics["Sharpe Ratio"]))
 
-# ── Holdings detail ────────────────────────────────────────────────────────────
-with st.expander("Holdings breakdown", expanded=False):
+# ── Detail tabs ────────────────────────────────────────────────────────────────
+tab_attr, tab_holdings = st.tabs(["Attribution", "Holdings"])
+
+with tab_attr:
+    # Stacked area — cumulative return contribution per asset
+    ret_attr = m.return_attribution(tw, r["asset_values"])
+    fig_stack = go.Figure()
+    for ticker in r["tickers"]:
+        fig_stack.add_trace(go.Scatter(
+            x=ret_attr.index,
+            y=(ret_attr[ticker] * 100).round(3),
+            name=ticker,
+            mode="lines",
+            stackgroup="one",
+            hovertemplate="%{y:.2f}%<extra>" + ticker + "</extra>",
+        ))
+    fig_stack.update_layout(
+        title="Return Contribution by Asset (stacked)",
+        xaxis_title="Date",
+        yaxis_title="Contribution to Portfolio Return (%)",
+        template="plotly_white",
+        hovermode="x unified",
+        height=400,
+        margin=dict(t=50, b=40),
+    )
+    st.plotly_chart(fig_stack, use_container_width=True)
+
+    col_ret, col_risk = st.columns(2)
+
+    # Total return contribution per asset — horizontal bar
+    with col_ret:
+        total_contrib = pd.Series(
+            {t: tw[t] * m.total_return(r["asset_values"][t]) for t in r["tickers"]}
+        ).sort_values(ascending=True)
+        bar_colors = ["#EF4444" if v < 0 else "#2563EB" for v in total_contrib]
+        fig_rc = go.Figure(go.Bar(
+            x=total_contrib.values * 100,
+            y=total_contrib.index.tolist(),
+            orientation="h",
+            marker_color=bar_colors,
+            text=[f"{v:.1f}%" for v in total_contrib.values * 100],
+            textposition="outside",
+        ))
+        fig_rc.update_layout(
+            title="Total Return Contribution",
+            xaxis_title="Contribution (%)",
+            template="plotly_white",
+            height=max(300, len(r["tickers"]) * 34 + 80),
+            margin=dict(t=50, b=20, l=10, r=60),
+        )
+        st.plotly_chart(fig_rc, use_container_width=True)
+
+    # Risk attribution — % of portfolio variance per asset
+    with col_risk:
+        risk_attr = m.risk_attribution(tw, r["returns"])
+        fig_risk = go.Figure(go.Pie(
+            labels=risk_attr.index.tolist(),
+            values=risk_attr["Variance %"].round(2).tolist(),
+            hole=0.44,
+            textinfo="label+percent",
+            textposition="outside",
+        ))
+        fig_risk.update_layout(
+            title="Risk Contribution (% of Portfolio Variance)",
+            showlegend=False,
+            height=max(300, len(r["tickers"]) * 34 + 80),
+            margin=dict(t=50, b=20, l=20, r=20),
+        )
+        st.plotly_chart(fig_risk, use_container_width=True)
+
+    # Attribution summary table
+    attr_rows = []
+    for ticker in r["tickers"]:
+        av = r["asset_values"][ticker]
+        rc = risk_attr.loc[ticker, "Variance %"]
+        ret_c = tw[ticker] * m.total_return(av)
+        attr_rows.append({
+            "Ticker": ticker,
+            "Weight": tw[ticker],
+            "Asset Return": m.total_return(av),
+            "Return Contrib": ret_c,
+            "Risk Contrib": rc / 100,
+            "Return/Risk": ret_c / (rc / 100) if rc > 0 else float("nan"),
+        })
+    df_attr = pd.DataFrame(attr_rows).set_index("Ticker")
+    st.dataframe(
+        df_attr.style.format({
+            "Weight": "{:.1%}",
+            "Asset Return": "{:.2%}",
+            "Return Contrib": "{:.2%}",
+            "Risk Contrib": "{:.2%}",
+            "Return/Risk": "{:.2f}",
+        }).apply(_rdylgn, subset=["Return Contrib", "Return/Risk"]),
+        use_container_width=True,
+        height=min(60 + len(r["tickers"]) * 38, 500),
+    )
+
+with tab_holdings:
     col_weights, col_corr = st.columns([1, 2])
 
     with col_weights:
@@ -307,7 +429,7 @@ with st.expander("Holdings breakdown", expanded=False):
             textposition="outside",
         ))
         fig_bar.update_layout(
-            title="Weights",
+            title="Portfolio Weights",
             xaxis_title="", yaxis_title="Weight (%)",
             template="plotly_white", height=320,
             margin=dict(t=40, b=20, l=20, r=20),

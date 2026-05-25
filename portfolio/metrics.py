@@ -83,6 +83,32 @@ def rolling_sharpe(
     return rs.rename("Rolling Sharpe")
 
 
+def return_attribution(weights: pd.Series, asset_values: dict) -> pd.DataFrame:
+    """Each column = weight_i * cumulative_return_i. Columns sum to portfolio cumulative return."""
+    tickers = weights.index.tolist()
+    return pd.DataFrame({t: weights[t] * (asset_values[t] - 1) for t in tickers})
+
+
+def risk_attribution(weights: pd.Series, returns: pd.DataFrame) -> pd.DataFrame:
+    """Component risk contribution. Returns Variance % and Vol Contrib % per asset."""
+    tickers = weights.index.tolist()
+    w = weights[tickers].values
+    cov = returns[tickers].cov().values
+    port_var = float(w @ cov @ w)
+    if port_var <= 0:
+        eq = np.ones(len(tickers)) / len(tickers)
+        return pd.DataFrame({"Variance %": eq * 100, "Vol Contrib %": eq * 100}, index=tickers)
+    component_var = w * (cov @ w)
+    port_vol = np.sqrt(port_var)
+    return pd.DataFrame(
+        {
+            "Variance %": component_var / port_var * 100,
+            "Vol Contrib %": (component_var / port_vol) / port_vol * 100,
+        },
+        index=tickers,
+    )
+
+
 def compute_metrics(
     values: pd.Series, benchmark: pd.Series = None, rf: float = 0.05
 ) -> dict:
