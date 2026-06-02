@@ -60,6 +60,53 @@ def fetch_prices(tickers: list, start: str, end: str) -> pd.DataFrame:
     return prices.dropna(how="all")
 
 
+TREASURY_TENORS = {
+    "3M T-Bill":   "^IRX",
+    "5Y Treasury":  "^FVX",
+    "10Y Treasury": "^TNX",
+    "30Y Treasury": "^TYX",
+}
+
+
+def fetch_treasury_yield(tenor_ticker: str, start: str, end: str) -> pd.Series:
+    """
+    Download the US Treasury yield series for a given ticker (e.g. '^IRX').
+    Returns a daily series in decimal form (5% → 0.05), forward-filled for holidays.
+    """
+    raw = yf.download(tenor_ticker, start=start, end=end, progress=False, auto_adjust=True)
+    if raw.empty:
+        return pd.Series(dtype=float)
+    close = raw["Close"]
+    if isinstance(close, pd.DataFrame):
+        close = close.iloc[:, 0]
+    return (close / 100).ffill()
+
+
+def build_rf_series(
+    yield_series: pd.Series,
+    price_index: pd.DatetimeIndex,
+    rebal_period: str = None,
+) -> pd.Series:
+    """
+    Create a stepped daily risk-free rate series aligned to price_index.
+    The yield is sampled at each rebalancing date and held constant until the next one.
+    Falls back to simple ffill if no rebalancing (buy-and-hold).
+    """
+    rf = yield_series.reindex(price_index, method="ffill").ffill().bfill()
+
+    if rebal_period is not None:
+        rebal_idx = set(pd.DatetimeIndex(price_index).to_series().resample(rebal_period).last())
+        stepped = rf.copy()
+        last_val = float(rf.iloc[0]) if not rf.empty else 0.05
+        for dt in price_index:
+            if dt in rebal_idx:
+                last_val = float(rf.get(dt, last_val))
+            stepped[dt] = last_val
+        return stepped
+
+    return rf
+
+
 def compute_target_weights(
     strategy: str,
     tickers: list,

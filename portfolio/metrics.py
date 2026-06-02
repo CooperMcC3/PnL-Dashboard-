@@ -8,6 +8,23 @@ def _rets(values: pd.Series) -> pd.Series:
     return values.pct_change().dropna()
 
 
+def _daily_rf(rf, index: pd.Index) -> pd.Series:
+    """
+    Convert rf (float or annual Series) to a daily Series aligned to index.
+    - float: broadcast as constant daily rate (annual / 252)
+    - Series: assumed annual, reindexed + ffilled, then divided by 252
+    """
+    if isinstance(rf, pd.Series):
+        return rf.reindex(index, method="ffill").ffill().bfill() / TRADING_DAYS
+    return pd.Series(rf / TRADING_DAYS, index=index)
+
+
+def _excess_rets(values: pd.Series, rf) -> pd.Series:
+    """Daily portfolio returns minus the daily risk-free rate."""
+    rets = _rets(values)
+    return rets - _daily_rf(rf, rets.index)
+
+
 def total_return(values: pd.Series) -> float:
     return float(values.iloc[-1] / values.iloc[0] - 1)
 
@@ -23,15 +40,24 @@ def annualized_volatility(values: pd.Series) -> float:
     return float(_rets(values).std() * np.sqrt(TRADING_DAYS))
 
 
-def sharpe_ratio(values: pd.Series, rf: float = 0.05) -> float:
+def sharpe_ratio(values: pd.Series, rf=0.05) -> float:
+    """
+    Sharpe ratio. rf can be a float (annualised constant) or a pd.Series
+    (daily annualised yield — e.g. from fetch_treasury_yield).
+    """
+    excess = _excess_rets(values, rf)
     vol = annualized_volatility(values)
-    return float((annualized_return(values) - rf) / vol) if vol > 0 else 0.0
+    if vol <= 0:
+        return 0.0
+    return float(excess.mean() * TRADING_DAYS / vol)
 
 
-def sortino_ratio(values: pd.Series, rf: float = 0.05) -> float:
-    rets = _rets(values)
-    downside = float(rets[rets < 0].std() * np.sqrt(TRADING_DAYS))
-    return float((annualized_return(values) - rf) / downside) if downside > 0 else 0.0
+def sortino_ratio(values: pd.Series, rf=0.05) -> float:
+    """Sortino ratio using time-varying or fixed rf."""
+    excess = _excess_rets(values, rf)
+    downside = float(excess[excess < 0].std() * np.sqrt(TRADING_DAYS))
+    ann_excess = float(excess.mean() * TRADING_DAYS)
+    return float(ann_excess / downside) if downside > 0 else 0.0
 
 
 def max_drawdown(values: pd.Series) -> float:
@@ -62,21 +88,25 @@ def beta(portfolio: pd.Series, benchmark: pd.Series) -> float:
     return float(cov[0, 1] / cov[1, 1]) if cov[1, 1] > 0 else float("nan")
 
 
-def alpha(portfolio: pd.Series, benchmark: pd.Series, rf: float = 0.05) -> float:
+def alpha(portfolio: pd.Series, benchmark: pd.Series, rf=0.05) -> float:
+    """Jensen's alpha. rf can be float or Series."""
     b = beta(portfolio, benchmark)
     if np.isnan(b):
         return float("nan")
+    # Use mean annualised rf for the alpha formula
+    if isinstance(rf, pd.Series):
+        rf_ann = float(rf.mean())
+    else:
+        rf_ann = rf
     port_ret = annualized_return(portfolio)
     bench_ret = annualized_return(benchmark)
-    return float(port_ret - (rf + b * (bench_ret - rf)))
+    return float(port_ret - (rf_ann + b * (bench_ret - rf_ann)))
 
 
-def rolling_sharpe(
-    values: pd.Series, window: int = TRADING_DAYS, rf: float = 0.05
-) -> pd.Series:
+def rolling_sharpe(values: pd.Series, window: int = TRADING_DAYS, rf=0.05) -> pd.Series:
+    """Rolling Sharpe. rf can be float or Series."""
     rets = _rets(values)
-    daily_rf = rf / TRADING_DAYS
-    excess = rets - daily_rf
+    excess = rets - _daily_rf(rf, rets.index)
     roll_mean = excess.rolling(window).mean()
     roll_std = rets.rolling(window).std()
     rs = roll_mean / roll_std * np.sqrt(TRADING_DAYS)
@@ -110,7 +140,7 @@ def risk_attribution(weights: pd.Series, returns: pd.DataFrame) -> pd.DataFrame:
 
 
 def compute_metrics(
-    values: pd.Series, benchmark: pd.Series = None, rf: float = 0.05
+    values: pd.Series, benchmark: pd.Series = None, rf=0.05
 ) -> dict:
     m = {
         "Total Return": total_return(values),
